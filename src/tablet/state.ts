@@ -99,6 +99,34 @@ export const LEFT_WIDTH: any = new AtomicInteger(0)
 export const STOPPED: any = new AtomicBoolean(false)
 /** a grip creation is already posted to the main thread */
 export const CREATE_PENDING: any = new AtomicBoolean(false)
+
+// diagnostics (shown on the settings page; see settings.ts)
+export const LAST_EVENT: any = new AtomicReference('\u2014')
+export const LAST_ERROR: any = new AtomicReference(null)
+export const MEASURES: any = new AtomicInteger(0)
+export const LAYOUTS: any = new AtomicInteger(0)
+
+/** routines record the last event / error through this (they can only call members) */
+export const Diag: any = inu.jvm.defineClass({
+  staticMethods: {
+    event: {
+      params: ['java.lang.String'],
+      returns: 'void',
+      body: inu.jvm.routine(function (msg: string) {
+        LAST_EVENT.set(msg)
+        Log.d(LOG_TAG, msg)
+      }),
+    },
+    error: {
+      params: ['java.lang.String', 'java.lang.Throwable'],
+      returns: 'void',
+      body: inu.jvm.routine(function (where: string, e: any) {
+        LAST_ERROR.set(where + ': ' + e)
+        Log.e(LOG_TAG, where + ' failed: ' + e)
+      }),
+    },
+  },
+})
 /** true between ACTION_DOWN and ACTION_UP/CANCEL of a grip drag */
 export const DRAGGING: any = new AtomicBoolean(false)
 

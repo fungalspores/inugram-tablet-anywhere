@@ -2,9 +2,9 @@
 // pick the new value up on their next run, so most changes apply immediately.
 
 import {
-  DEFAULT_MIN_WINDOW_DP, ENABLED, FORCE_TABLET, GRIP_ON, MIN_LEFT_DP, MIN_RIGHT_DP,
-  MIN_WINDOW, RATIO_MIN, STOCK_LEFT_PERMILLE, getRatio, setEnabled, setForceTablet,
-  setGripOn, setMinWindow, setRatio,
+  DEFAULT_MIN_WINDOW_DP, ENABLED, FORCE_TABLET, GRIP_ON, LAYOUTS, LAST_ERROR, LAST_EVENT,
+  MEASURES, MIN_LEFT_DP, MIN_RIGHT_DP, MIN_WINDOW, RATIO, RATIO_MIN, STOCK_LEFT_PERMILLE,
+  getRatio, setEnabled, setForceTablet, setGripOn, setMinWindow, setRatio,
 } from './state.js'
 import { postInvalidatePanes } from './grip.js'
 
@@ -12,7 +12,21 @@ const RATIO_MIN_PCT = Math.ceil(RATIO_MIN / 10)
 
 export type Relayout = () => void
 
-export const makeSettingsPage = (relayout: Relayout): any => {
+/** describes the plugin state for the diagnostics row */
+export type DiagInfo = () => string
+
+const diagRow = (info: DiagInfo): any =>
+  inu.ui.button({
+    id: 'diag',
+    text: 'Диагностика разделителя',
+    subtitle: info(),
+    multiline: true,
+    onClick: () => {
+      LAST_ERROR.call('set', null)
+    },
+  })
+
+export const makeSettingsPage = (relayout: Relayout, diagInfo: DiagInfo): any => {
   const applyRatio = (permille: number): void => {
     setRatio(permille)
     relayout()
@@ -91,6 +105,7 @@ export const makeSettingsPage = (relayout: Relayout): any => {
         `По умолчанию Telegram отдаёт списку чатов ${STOCK_LEFT_PERMILLE / 10}% (минимум ${MIN_LEFT_DP}dp). `
         + `Чату всегда остаётся минимум ${MIN_RIGHT_DP}dp.`,
       ),
+      diagRow(diagInfo),
     ],
   })
   return page

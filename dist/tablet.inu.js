@@ -2,7 +2,7 @@
 // @name         Tablet Anywhere
 // @id           com.github.fungalspores.tablet-anywhere
 // @author       fungalspores
-// @version      1.3.0
+// @version      1.3.6
 // @description  Two-pane tablet layout in split-screen, windows and portrait, not only fullscreen
 // @description:ru Планшетный режим (две панели) в split-screen, окне и портрете, а не только на весь экран
 // @icon         inu://settings
@@ -73,6 +73,65 @@ var SCOPE_FAKED = new AtomicBoolean(false);
 var LEFT_WIDTH = new AtomicInteger(0);
 var STOPPED = new AtomicBoolean(false);
 var CREATE_PENDING = new AtomicBoolean(false);
+var LAST_EVENT = new AtomicReference("—");
+var LAST_ERROR = new AtomicReference(null);
+var MEASURES = new AtomicInteger(0);
+var LAYOUTS = new AtomicInteger(0);
+var Diag = inu.jvm.defineClass({
+  staticMethods: {
+    event: {
+      params: ["java.lang.String"],
+      returns: "void",
+      body: inu.jvm.routine({
+        v: 1,
+        source: `
+        function (msg: string) {
+                LAST_EVENT.set(msg)
+                Log.d(LOG_TAG, msg)
+              }`,
+        captures: ["LAST_EVENT", "Log", "LOG_TAG"],
+        slots: 0,
+        code: [
+          ["capture", 0],
+          ["capture", 1],
+          ["capture", 2],
+          ["arg", [0]],
+          ["call", 0, ["set"], [3]],
+          ["call", 1, ["d"], [2, 3]]
+        ],
+        tries: []
+      }, [LAST_EVENT, Log, LOG_TAG])
+    },
+    error: {
+      params: ["java.lang.String", "java.lang.Throwable"],
+      returns: "void",
+      body: inu.jvm.routine({
+        v: 1,
+        source: `
+        function (where: string, e: any) {
+                LAST_ERROR.set(where + ': ' + e)
+                Log.e(LOG_TAG, where + ' failed: ' + e)
+              }`,
+        captures: ["LAST_ERROR", "Log", "LOG_TAG"],
+        slots: 0,
+        code: [
+          ["capture", 0],
+          ["capture", 1],
+          ["capture", 2],
+          ["arg", [0]],
+          ["add", 3, [": "]],
+          ["arg", [1]],
+          ["add", 4, 5],
+          ["call", 0, ["set"], [6]],
+          ["add", 3, [" failed: "]],
+          ["add", 8, 5],
+          ["call", 1, ["e"], [2, 9]]
+        ],
+        tries: []
+      }, [LAST_ERROR, Log, LOG_TAG])
+    }
+  }
+});
 var DRAGGING = new AtomicBoolean(false);
 var GRIP_PREFIX = "inu.tablet-anywhere.grip";
 var GRIP_TAG = GRIP_PREFIX + "." + Date.now();
@@ -641,9 +700,11 @@ var installHooks = () => [
 // src/tablet/grip.ts
 var GRIP_W = AU.callStatic("dp", 16);
 var GRIP_HALF = Math.floor(GRIP_W / 2);
-var DRAG_OFFSET = new AtomicInteger(0);
+var PILL_COLOR = 2575861896 - 4294967296;
+var DRAG_OFFSET = new AtomicReference();
 var LAST_DOWN = new AtomicReference();
 var LAST_WHY = new AtomicReference();
+var TOUCH_HOLDER = new AtomicReference();
 var FindGrip = inu.jvm.defineClass({
   staticMethods: {
     in: {
@@ -788,280 +849,362 @@ var Insets = inu.jvm.defineClass({
     }
   }
 });
-var makeCreateGrip = (touch) => inu.jvm.routine({
-  v: 1,
-  source: `
-  () => {
-    CREATE_PENDING.set(false)
-    try {
-      if (STOPPED.get()) return
-      const a = LA.instance
-      if (a === null || a.launchLayout === null) return
-      const l = a.launchLayout
-      if (FindGrip.in(l) !== null) return
-      const pill = new GradientDrawable()
-      pill.setColor(0x99888888 | 0)
-      pill.setCornerRadius(AU.dp(2) + 0.5)
-      pill.setSize(AU.dp(4), AU.dp(56))
-      const layers = JArray.newInstance(Drawable, 1)
-      JArray.set(layers, 0, pill)
-      const bg = new LayerDrawable(layers)
-      bg.setLayerGravity(0, 17) // Gravity.CENTER
-      const h = new View(a)
-      h.setTag(GRIP_TAG)
-      h.setBackground(bg)
-      h.setAlpha(0.6)
-      h.setClickable(true)
-      h.setOnTouchListener(touch)
-      try {
-        h.setPointerIcon(PointerIcon.getSystemIcon(a, POINTER_GRAB))
-      } catch (e) {
-      }
-      l.addView(h)
-      l.requestLayout()
-    } catch (e) {
-      Log.e(LOG_TAG, 'createGrip failed: ' + e)
+var Create = inu.jvm.defineClass({
+  staticMethods: {
+    grip: {
+      params: [],
+      returns: "void",
+      body: inu.jvm.routine({
+        v: 1,
+        source: `
+        function () {
+                CREATE_PENDING.set(false)
+                try {
+                  if (STOPPED.get()) return
+                  const a = LA.instance
+                  if (a === null || a.launchLayout === null) {
+                    Diag.event('create: no activity')
+                    return
+                  }
+                  const l = a.launchLayout
+                  if (FindGrip.in(l) !== null) return
+                  const pill = new GradientDrawable()
+                  pill.setColor(PILL_COLOR)
+                  pill.setCornerRadius(AU.dp(2) + 0.5)
+                  pill.setSize(AU.dp(4), AU.dp(56))
+                  const layers = JArray.newInstance(Drawable, 1)
+                  JArray.set(layers, 0, pill)
+                  const bg = new LayerDrawable(layers)
+                  bg.setLayerGravity(0, 17) // Gravity.CENTER
+                  const h = new View(a)
+                  h.setTag(GRIP_TAG)
+                  h.setBackground(bg)
+                  h.setAlpha(0.6)
+                  h.setClickable(true)
+                  const touch = TOUCH_HOLDER.get()
+                  if (touch !== null) h.setOnTouchListener(touch)
+                  try {
+                    h.setPointerIcon(PointerIcon.getSystemIcon(a, POINTER_GRAB))
+                  } catch (e) {
+                  }
+                  l.addView(h)
+                  l.requestLayout()
+                  Diag.event('created')
+                } catch (e) {
+                  Diag.error('create', e)
+                }
+              }`,
+        captures: ["CREATE_PENDING", "STOPPED", "LA", "Diag", "FindGrip", "GradientDrawable", "PILL_COLOR", "AU", "JArray", "Drawable", "LayerDrawable", "View", "GRIP_TAG", "TOUCH_HOLDER", "PointerIcon", "POINTER_GRAB"],
+        slots: 1,
+        code: [
+          ["capture", 0],
+          ["capture", 1],
+          ["capture", 2],
+          ["capture", 3],
+          ["capture", 4],
+          ["capture", 5],
+          ["capture", 6],
+          ["capture", 7],
+          ["capture", 8],
+          ["capture", 9],
+          ["capture", 10],
+          ["capture", 11],
+          ["capture", 12],
+          ["capture", 13],
+          ["capture", 14],
+          ["capture", 15],
+          ["call", 0, ["set"], [[false]]],
+          ["call", 1, ["get"], []],
+          ["jumpIfFalsy", 17, 20],
+          ["return"],
+          ["get", 2, ["instance"]],
+          ["eq", 20, [null]],
+          ["setSlot", 0, 21],
+          ["jumpIfTruthy", 21, 27],
+          ["get", 20, ["launchLayout"]],
+          ["eq", 24, [null]],
+          ["setSlot", 0, 25],
+          ["getSlot", 0],
+          ["jumpIfFalsy", 27, 31],
+          ["call", 3, ["event"], [["create: no activity"]]],
+          ["return"],
+          ["get", 20, ["launchLayout"]],
+          ["call", 4, ["in"], [31]],
+          ["ne", 32, [null]],
+          ["jumpIfFalsy", 33, 36],
+          ["return"],
+          ["new", 5, []],
+          ["call", 36, ["setColor"], [6]],
+          ["call", 7, ["dp"], [[2]]],
+          ["add", 38, [0.5]],
+          ["call", 36, ["setCornerRadius"], [39]],
+          ["call", 7, ["dp"], [[4]]],
+          ["call", 7, ["dp"], [[56]]],
+          ["call", 36, ["setSize"], [41, 42]],
+          ["call", 8, ["newInstance"], [9, [1]]],
+          ["call", 8, ["set"], [44, [0], 36]],
+          ["new", 10, [44]],
+          ["call", 46, ["setLayerGravity"], [[0], [17]]],
+          ["new", 11, [20]],
+          ["call", 48, ["setTag"], [12]],
+          ["call", 48, ["setBackground"], [46]],
+          ["call", 48, ["setAlpha"], [[0.6]]],
+          ["call", 48, ["setClickable"], [[true]]],
+          ["call", 13, ["get"], []],
+          ["ne", 53, [null]],
+          ["jumpIfFalsy", 54, 57],
+          ["call", 48, ["setOnTouchListener"], [53]],
+          ["call", 14, ["getSystemIcon"], [20, 15]],
+          ["call", 48, ["setPointerIcon"], [57]],
+          ["jump", 61],
+          ["catch"],
+          ["call", 31, ["addView"], [48]],
+          ["call", 31, ["requestLayout"], []],
+          ["call", 3, ["event"], [["created"]]],
+          ["jump", 67],
+          ["catch"],
+          ["call", 3, ["error"], [["create"], 65]]
+        ],
+        tries: [[17, 19, 65], [20, 30, 65], [31, 35, 65], [36, 64, 65], [57, 59, 60]]
+      }, [CREATE_PENDING, STOPPED, LA, Diag, FindGrip, GradientDrawable, PILL_COLOR, AU, JArray, Drawable, LayerDrawable, View, GRIP_TAG, TOUCH_HOLDER, PointerIcon, POINTER_GRAB])
     }
-  }`,
-  captures: ["CREATE_PENDING", "STOPPED", "LA", "FindGrip", "GradientDrawable", "AU", "JArray", "Drawable", "LayerDrawable", "View", "GRIP_TAG", "touch", "PointerIcon", "POINTER_GRAB", "Log", "LOG_TAG"],
-  slots: 1,
-  code: [
-    ["capture", 0],
-    ["capture", 1],
-    ["capture", 2],
-    ["capture", 3],
-    ["capture", 4],
-    ["capture", 5],
-    ["capture", 6],
-    ["capture", 7],
-    ["capture", 8],
-    ["capture", 9],
-    ["capture", 10],
-    ["capture", 11],
-    ["capture", 12],
-    ["capture", 13],
-    ["capture", 14],
-    ["capture", 15],
-    ["call", 0, ["set"], [[false]]],
-    ["call", 1, ["get"], []],
-    ["jumpIfFalsy", 17, 20],
-    ["return"],
-    ["get", 2, ["instance"]],
-    ["eq", 20, [null]],
-    ["setSlot", 0, 21],
-    ["jumpIfTruthy", 21, 27],
-    ["get", 20, ["launchLayout"]],
-    ["eq", 24, [null]],
-    ["setSlot", 0, 25],
-    ["getSlot", 0],
-    ["jumpIfFalsy", 27, 30],
-    ["return"],
-    ["get", 20, ["launchLayout"]],
-    ["call", 3, ["in"], [30]],
-    ["ne", 31, [null]],
-    ["jumpIfFalsy", 32, 35],
-    ["return"],
-    ["new", 4, []],
-    ["bitOr", [2575861896], [0]],
-    ["call", 35, ["setColor"], [36]],
-    ["call", 5, ["dp"], [[2]]],
-    ["add", 38, [0.5]],
-    ["call", 35, ["setCornerRadius"], [39]],
-    ["call", 5, ["dp"], [[4]]],
-    ["call", 5, ["dp"], [[56]]],
-    ["call", 35, ["setSize"], [41, 42]],
-    ["call", 6, ["newInstance"], [7, [1]]],
-    ["call", 6, ["set"], [44, [0], 35]],
-    ["new", 8, [44]],
-    ["call", 46, ["setLayerGravity"], [[0], [17]]],
-    ["new", 9, [20]],
-    ["call", 48, ["setTag"], [10]],
-    ["call", 48, ["setBackground"], [46]],
-    ["call", 48, ["setAlpha"], [[0.6]]],
-    ["call", 48, ["setClickable"], [[true]]],
-    ["call", 48, ["setOnTouchListener"], [11]],
-    ["call", 12, ["getSystemIcon"], [20, 13]],
-    ["call", 48, ["setPointerIcon"], [54]],
-    ["jump", 58],
-    ["catch"],
-    ["call", 30, ["addView"], [48]],
-    ["call", 30, ["requestLayout"], []],
-    ["jump", 64],
-    ["catch"],
-    ["add", ["createGrip failed: "], 61],
-    ["call", 14, ["e"], [15, 62]]
-  ],
-  tries: [[17, 19, 61], [20, 29, 61], [30, 34, 61], [35, 60, 61], [54, 56, 57]]
-}, [CREATE_PENDING, STOPPED, LA, FindGrip, GradientDrawable, AU, JArray, Drawable, LayerDrawable, View, GRIP_TAG, touch, PointerIcon, POINTER_GRAB, Log, LOG_TAG]);
-var removeGrips = inu.jvm.routine({
-  v: 1,
-  source: `
-  () => {
-    try {
-      const a = LA.instance
-      if (a === null || a.launchLayout === null) return
-      FindGrip.in(a.launchLayout)
-      a.launchLayout.requestLayout()
-    } catch (e) {
+  }
+});
+var Invalidate = inu.jvm.defineClass({
+  staticMethods: {
+    panes: {
+      params: [],
+      returns: "void",
+      body: inu.jvm.routine({
+        v: 1,
+        source: `
+        function () {
+                try {
+                  const a = LA.instance
+                  if (a === null) return
+                  const q = new ArrayDeque()
+                  if (a.actionBarLayout !== null) q.add(a.actionBarLayout.getView())
+                  if (a.rightActionBarLayout !== null) q.add(a.rightActionBarLayout.getView())
+                  if (a.layersActionBarLayout !== null) q.add(a.layersActionBarLayout.getView())
+                  let n = 0
+                  while (!q.isEmpty() && n < 5000) {
+                    const v = q.poll()
+                    n++
+                    v.forceLayout()
+                    if (v instanceof ViewGroup) {
+                      for (let i = 0; i < v.getChildCount(); i++) q.add(v.getChildAt(i))
+                    }
+                  }
+                  // message layouts are keyed by width with a 52dp hysteresis: reset them
+                  const rl = a.rightActionBarLayout
+                  const f = rl === null ? null : rl.getLastFragment()
+                  if (f !== null && f instanceof ChatActivity) {
+                    const msgs = f.messages
+                    if (msgs !== null) {
+                      for (const m of msgs) {
+                        m.forceUpdate = true
+                        m.layoutCreated = false
+                      }
+                    }
+                    const ad = f.chatAdapter
+                    if (ad !== null) ad.notifyDataSetChanged()
+                  }
+                  const l = a.launchLayout
+                  if (l !== null) l.requestLayout()
+                } catch (e) {
+                  Diag.error('invalidate', e)
+                }
+              }`,
+        captures: ["LA", "ArrayDeque", "ViewGroup", "ChatActivity", "Diag"],
+        slots: 3,
+        code: [
+          ["capture", 0],
+          ["capture", 1],
+          ["capture", 2],
+          ["capture", 3],
+          ["capture", 4],
+          ["get", 0, ["instance"]],
+          ["eq", 5, [null]],
+          ["jumpIfFalsy", 6, 9],
+          ["return"],
+          ["new", 1, []],
+          ["get", 5, ["actionBarLayout"]],
+          ["ne", 10, [null]],
+          ["jumpIfFalsy", 11, 16],
+          ["get", 5, ["actionBarLayout"]],
+          ["call", 13, ["getView"], []],
+          ["call", 9, ["add"], [14]],
+          ["get", 5, ["rightActionBarLayout"]],
+          ["ne", 16, [null]],
+          ["jumpIfFalsy", 17, 22],
+          ["get", 5, ["rightActionBarLayout"]],
+          ["call", 19, ["getView"], []],
+          ["call", 9, ["add"], [20]],
+          ["get", 5, ["layersActionBarLayout"]],
+          ["ne", 22, [null]],
+          ["jumpIfFalsy", 23, 28],
+          ["get", 5, ["layersActionBarLayout"]],
+          ["call", 25, ["getView"], []],
+          ["call", 9, ["add"], [26]],
+          ["setSlot", 0, [0]],
+          ["call", 9, ["isEmpty"], []],
+          ["not", 29],
+          ["setSlot", 1, 30],
+          ["jumpIfFalsy", 30, 36],
+          ["getSlot", 0],
+          ["lt", 33, [5e3]],
+          ["setSlot", 1, 34],
+          ["getSlot", 1],
+          ["jumpIfFalsy", 36, 58],
+          ["call", 9, ["poll"], []],
+          ["getSlot", 0],
+          ["add", 39, [1]],
+          ["setSlot", 0, 40],
+          ["call", 38, ["forceLayout"], []],
+          ["instanceOf", 38, 2],
+          ["jumpIfFalsy", 43, 57],
+          ["setSlot", 2, [0]],
+          ["getSlot", 2],
+          ["call", 38, ["getChildCount"], []],
+          ["lt", 46, 47],
+          ["jumpIfFalsy", 48, 57],
+          ["getSlot", 2],
+          ["call", 38, ["getChildAt"], [50]],
+          ["call", 9, ["add"], [51]],
+          ["getSlot", 2],
+          ["add", 53, [1]],
+          ["setSlot", 2, 54],
+          ["loop", 46],
+          ["loop", 29],
+          ["get", 5, ["rightActionBarLayout"]],
+          ["eq", 58, [null]],
+          ["jumpIfFalsy", 59, 63],
+          ["setSlot", 1, [null]],
+          ["jump", 65],
+          ["call", 58, ["getLastFragment"], []],
+          ["setSlot", 1, 63],
+          ["getSlot", 1],
+          ["ne", 65, [null]],
+          ["setSlot", 1, 66],
+          ["jumpIfFalsy", 66, 71],
+          ["instanceOf", 65, 3],
+          ["setSlot", 1, 69],
+          ["getSlot", 1],
+          ["jumpIfFalsy", 71, 85],
+          ["get", 65, ["messages"]],
+          ["ne", 73, [null]],
+          ["jumpIfFalsy", 74, 81],
+          ["iterate", 73],
+          ["advance", 76, 81],
+          ["set", 77, ["forceUpdate"], [true]],
+          ["set", 77, ["layoutCreated"], [false]],
+          ["loop", 77],
+          ["get", 65, ["chatAdapter"]],
+          ["ne", 81, [null]],
+          ["jumpIfFalsy", 82, 85],
+          ["call", 81, ["notifyDataSetChanged"], []],
+          ["get", 5, ["launchLayout"]],
+          ["ne", 85, [null]],
+          ["jumpIfFalsy", 86, 89],
+          ["call", 85, ["requestLayout"], []],
+          ["jump", 92],
+          ["catch"],
+          ["call", 4, ["error"], [["invalidate"], 90]]
+        ],
+        tries: [[5, 8, 90], [9, 89, 90]]
+      }, [LA, ArrayDeque, ViewGroup, ChatActivity, Diag])
     }
-  }`,
-  captures: ["LA", "FindGrip"],
-  slots: 1,
-  code: [
-    ["capture", 0],
-    ["capture", 1],
-    ["get", 0, ["instance"]],
-    ["eq", 2, [null]],
-    ["setSlot", 0, 3],
-    ["jumpIfTruthy", 3, 9],
-    ["get", 2, ["launchLayout"]],
-    ["eq", 6, [null]],
-    ["setSlot", 0, 7],
-    ["getSlot", 0],
-    ["jumpIfFalsy", 9, 12],
-    ["return"],
-    ["get", 2, ["launchLayout"]],
-    ["call", 1, ["in"], [12]],
-    ["get", 2, ["launchLayout"]],
-    ["call", 14, ["requestLayout"], []],
-    ["jump", 18],
-    ["catch"]
-  ],
-  tries: [[2, 11, 17], [12, 16, 17]]
-}, [LA, FindGrip]);
-var invalidatePanes = inu.jvm.routine({
-  v: 1,
-  source: `
-  () => {
-    try {
-      const a = LA.instance
-      if (a === null) return
-      const q = new ArrayDeque()
-      if (a.actionBarLayout !== null) q.add(a.actionBarLayout.getView())
-      if (a.rightActionBarLayout !== null) q.add(a.rightActionBarLayout.getView())
-      let n = 0
-      while (!q.isEmpty() && n < 5000) {
-        const v = q.poll()
-        n++
-        v.forceLayout()
-        if (v instanceof ViewGroup) {
-          for (let i = 0; i < v.getChildCount(); i++) q.add(v.getChildAt(i))
-        }
-      }
-      // message layouts are keyed by width with a 52dp hysteresis: reset them
-      const rl = a.rightActionBarLayout
-      const f = rl === null ? null : rl.getLastFragment()
-      if (f !== null && f instanceof ChatActivity) {
-        const msgs = f.messages
-        if (msgs !== null) {
-          for (const m of msgs) {
-            m.forceUpdate = true
-            m.layoutCreated = false
-          }
-        }
-        const ad = f.chatAdapter
-        if (ad !== null) ad.notifyDataSetChanged()
-      }
-      const l = a.launchLayout
-      if (l !== null) l.requestLayout()
-    } catch (e) {
-      Log.e(LOG_TAG, 'invalidatePanes failed: ' + e)
+  }
+});
+var RunnableC = inu.jvm.cls("java.lang.Runnable");
+var PostedCreate = inu.jvm.defineClass({
+  interfaces: [RunnableC],
+  methods: {
+    run: {
+      params: [],
+      returns: "void",
+      body: inu.jvm.routine({
+        v: 1,
+        source: `function () { Create.grip() }`,
+        captures: ["Create"],
+        slots: 0,
+        code: [
+          ["capture", 0],
+          ["call", 0, ["grip"], []]
+        ],
+        tries: []
+      }, [Create])
     }
-  }`,
-  captures: ["LA", "ArrayDeque", "ViewGroup", "ChatActivity", "Log", "LOG_TAG"],
-  slots: 3,
-  code: [
-    ["capture", 0],
-    ["capture", 1],
-    ["capture", 2],
-    ["capture", 3],
-    ["capture", 4],
-    ["capture", 5],
-    ["get", 0, ["instance"]],
-    ["eq", 6, [null]],
-    ["jumpIfFalsy", 7, 10],
-    ["return"],
-    ["new", 1, []],
-    ["get", 6, ["actionBarLayout"]],
-    ["ne", 11, [null]],
-    ["jumpIfFalsy", 12, 17],
-    ["get", 6, ["actionBarLayout"]],
-    ["call", 14, ["getView"], []],
-    ["call", 10, ["add"], [15]],
-    ["get", 6, ["rightActionBarLayout"]],
-    ["ne", 17, [null]],
-    ["jumpIfFalsy", 18, 23],
-    ["get", 6, ["rightActionBarLayout"]],
-    ["call", 20, ["getView"], []],
-    ["call", 10, ["add"], [21]],
-    ["setSlot", 0, [0]],
-    ["call", 10, ["isEmpty"], []],
-    ["not", 24],
-    ["setSlot", 1, 25],
-    ["jumpIfFalsy", 25, 31],
-    ["getSlot", 0],
-    ["lt", 28, [5e3]],
-    ["setSlot", 1, 29],
-    ["getSlot", 1],
-    ["jumpIfFalsy", 31, 53],
-    ["call", 10, ["poll"], []],
-    ["getSlot", 0],
-    ["add", 34, [1]],
-    ["setSlot", 0, 35],
-    ["call", 33, ["forceLayout"], []],
-    ["instanceOf", 33, 2],
-    ["jumpIfFalsy", 38, 52],
-    ["setSlot", 2, [0]],
-    ["getSlot", 2],
-    ["call", 33, ["getChildCount"], []],
-    ["lt", 41, 42],
-    ["jumpIfFalsy", 43, 52],
-    ["getSlot", 2],
-    ["call", 33, ["getChildAt"], [45]],
-    ["call", 10, ["add"], [46]],
-    ["getSlot", 2],
-    ["add", 48, [1]],
-    ["setSlot", 2, 49],
-    ["loop", 41],
-    ["loop", 24],
-    ["get", 6, ["rightActionBarLayout"]],
-    ["eq", 53, [null]],
-    ["jumpIfFalsy", 54, 58],
-    ["setSlot", 1, [null]],
-    ["jump", 60],
-    ["call", 53, ["getLastFragment"], []],
-    ["setSlot", 1, 58],
-    ["getSlot", 1],
-    ["ne", 60, [null]],
-    ["setSlot", 1, 61],
-    ["jumpIfFalsy", 61, 66],
-    ["instanceOf", 60, 3],
-    ["setSlot", 1, 64],
-    ["getSlot", 1],
-    ["jumpIfFalsy", 66, 80],
-    ["get", 60, ["messages"]],
-    ["ne", 68, [null]],
-    ["jumpIfFalsy", 69, 76],
-    ["iterate", 68],
-    ["advance", 71, 76],
-    ["set", 72, ["forceUpdate"], [true]],
-    ["set", 72, ["layoutCreated"], [false]],
-    ["loop", 72],
-    ["get", 60, ["chatAdapter"]],
-    ["ne", 76, [null]],
-    ["jumpIfFalsy", 77, 80],
-    ["call", 76, ["notifyDataSetChanged"], []],
-    ["get", 6, ["launchLayout"]],
-    ["ne", 80, [null]],
-    ["jumpIfFalsy", 81, 84],
-    ["call", 80, ["requestLayout"], []],
-    ["jump", 88],
-    ["catch"],
-    ["add", ["invalidatePanes failed: "], 85],
-    ["call", 4, ["e"], [5, 86]]
-  ],
-  tries: [[6, 9, 85], [10, 84, 85]]
-}, [LA, ArrayDeque, ViewGroup, ChatActivity, Log, LOG_TAG]);
+  }
+});
+var PostedInvalidate = inu.jvm.defineClass({
+  interfaces: [RunnableC],
+  methods: {
+    run: {
+      params: [],
+      returns: "void",
+      body: inu.jvm.routine({
+        v: 1,
+        source: `function () { Invalidate.panes() }`,
+        captures: ["Invalidate"],
+        slots: 0,
+        code: [
+          ["capture", 0],
+          ["call", 0, ["panes"], []]
+        ],
+        tries: []
+      }, [Invalidate])
+    }
+  }
+});
+var PostedRemove = inu.jvm.defineClass({
+  interfaces: [RunnableC],
+  methods: {
+    run: {
+      params: [],
+      returns: "void",
+      body: inu.jvm.routine({
+        v: 1,
+        source: `
+        function () {
+                try {
+                  const a = LA.instance
+                  if (a === null || a.launchLayout === null) return
+                  FindGrip.in(a.launchLayout)
+                  a.launchLayout.requestLayout()
+                } catch (e) {
+                }
+              }`,
+        captures: ["LA", "FindGrip"],
+        slots: 1,
+        code: [
+          ["capture", 0],
+          ["capture", 1],
+          ["get", 0, ["instance"]],
+          ["eq", 2, [null]],
+          ["setSlot", 0, 3],
+          ["jumpIfTruthy", 3, 9],
+          ["get", 2, ["launchLayout"]],
+          ["eq", 6, [null]],
+          ["setSlot", 0, 7],
+          ["getSlot", 0],
+          ["jumpIfFalsy", 9, 12],
+          ["return"],
+          ["get", 2, ["launchLayout"]],
+          ["call", 1, ["in"], [12]],
+          ["get", 2, ["launchLayout"]],
+          ["call", 14, ["requestLayout"], []],
+          ["jump", 18],
+          ["catch"]
+        ],
+        tries: [[2, 11, 17], [12, 16, 17]]
+      }, [LA, FindGrip])
+    }
+  }
+});
+var INVALIDATE_RUNNABLE = new PostedInvalidate();
+var CREATE_RUNNABLE = new PostedCreate();
+var REMOVE_RUNNABLE = new PostedRemove();
 var GripTouch = inu.jvm.defineClass({
   interfaces: [inu.jvm.cls("android.view.View$OnTouchListener")],
   methods: {
@@ -1085,7 +1228,7 @@ var GripTouch = inu.jvm.defineClass({
                       LAST_DOWN.set(null)
                       RATIO.set(0)
                       RATIO_PREFS.edit().putInt(RATIO_PREF_KEY, 0).apply()
-                      invalidatePanes.run()
+                      Invalidate.panes()
                       p.requestLayout()
                       return true
                     }
@@ -1100,7 +1243,7 @@ var GripTouch = inu.jvm.defineClass({
                     const w = p.getWidth()
                     if (w > 0) {
                       // divider x = grip left + finger offset inside the grip
-                      const x = v.getLeft() + e.getX() - DRAG_OFFSET.get()
+                      const x = v.getLeft() + e.getX() - DRAG_OFFSET.get().intValue()
                       const r = Pane.ratioAt(JMath.round(x), w)
                       if (r !== RATIO.get()) {
                         RATIO.set(r)
@@ -1115,17 +1258,17 @@ var GripTouch = inu.jvm.defineClass({
                     v.setAlpha(0.6)
                     if (act === 1) {
                       RATIO_PREFS.edit().putInt(RATIO_PREF_KEY, RATIO.get()).apply()
-                      invalidatePanes.run()
+                      Invalidate.panes()
                     }
                     return true
                   }
                   return true
                 } catch (err) {
-                  Log.e(LOG_TAG, 'grip touch failed: ' + err)
+                  Diag.error('touch', err)
                   return false
                 }
               }`,
-        captures: ["LAST_DOWN", "DOUBLE_TAP_MS", "RATIO", "RATIO_PREFS", "RATIO_PREF_KEY", "invalidatePanes", "DRAGGING", "DRAG_OFFSET", "JMath", "Pane", "Log", "LOG_TAG"],
+        captures: ["LAST_DOWN", "DOUBLE_TAP_MS", "RATIO", "RATIO_PREFS", "RATIO_PREF_KEY", "Invalidate", "DRAGGING", "DRAG_OFFSET", "JMath", "Pane", "Diag"],
         slots: 1,
         code: [
           ["capture", 0],
@@ -1139,68 +1282,68 @@ var GripTouch = inu.jvm.defineClass({
           ["capture", 8],
           ["capture", 9],
           ["capture", 10],
-          ["capture", 11],
           ["arg", [0]],
-          ["call", 12, ["getParent"], []],
-          ["eq", 13, [null]],
-          ["jumpIfFalsy", 14, 17],
+          ["call", 11, ["getParent"], []],
+          ["eq", 12, [null]],
+          ["jumpIfFalsy", 13, 16],
           ["return", [false]],
           ["arg", [1]],
-          ["call", 17, ["getActionMasked"], []],
-          ["eq", 18, [0]],
-          ["jumpIfFalsy", 19, 47],
-          ["call", 17, ["getDownTime"], []],
+          ["call", 16, ["getActionMasked"], []],
+          ["eq", 17, [0]],
+          ["jumpIfFalsy", 18, 46],
+          ["call", 16, ["getDownTime"], []],
           ["call", 0, ["get"], []],
-          ["call", 0, ["set"], [21]],
-          ["ne", 22, [null]],
-          ["setSlot", 0, 24],
-          ["jumpIfFalsy", 24, 30],
-          ["sub", 21, 22],
-          ["lt", 27, 1],
-          ["setSlot", 0, 28],
+          ["call", 0, ["set"], [20]],
+          ["ne", 21, [null]],
+          ["setSlot", 0, 23],
+          ["jumpIfFalsy", 23, 29],
+          ["sub", 20, 21],
+          ["lt", 26, 1],
+          ["setSlot", 0, 27],
           ["getSlot", 0],
-          ["jumpIfFalsy", 30, 40],
+          ["jumpIfFalsy", 29, 39],
           ["call", 0, ["set"], [[null]]],
           ["call", 2, ["set"], [[0]]],
           ["call", 3, ["edit"], []],
-          ["call", 34, ["putInt"], [4, [0]]],
-          ["call", 35, ["apply"], []],
-          ["call", 5, ["run"], []],
-          ["call", 13, ["requestLayout"], []],
+          ["call", 33, ["putInt"], [4, [0]]],
+          ["call", 34, ["apply"], []],
+          ["call", 5, ["panes"], []],
+          ["call", 12, ["requestLayout"], []],
           ["return", [true]],
           ["call", 6, ["set"], [[true]]],
-          ["call", 17, ["getX"], []],
-          ["call", 8, ["round"], [41]],
-          ["call", 7, ["set"], [42]],
-          ["call", 12, ["setAlpha"], [[1]]],
-          ["call", 13, ["requestDisallowInterceptTouchEvent"], [[true]]],
+          ["call", 16, ["getX"], []],
+          ["call", 8, ["round"], [40]],
+          ["call", 7, ["set"], [41]],
+          ["call", 11, ["setAlpha"], [[1]]],
+          ["call", 12, ["requestDisallowInterceptTouchEvent"], [[true]]],
           ["return", [true]],
-          ["eq", 18, [2]],
-          ["jumpIfFalsy", 47, 69],
+          ["eq", 17, [2]],
+          ["jumpIfFalsy", 46, 69],
           ["call", 6, ["get"], []],
-          ["not", 49],
-          ["jumpIfFalsy", 50, 53],
+          ["not", 48],
+          ["jumpIfFalsy", 49, 52],
           ["return", [false]],
-          ["call", 13, ["getWidth"], []],
-          ["gt", 53, [0]],
-          ["jumpIfFalsy", 54, 68],
-          ["call", 12, ["getLeft"], []],
-          ["call", 17, ["getX"], []],
-          ["add", 56, 57],
+          ["call", 12, ["getWidth"], []],
+          ["gt", 52, [0]],
+          ["jumpIfFalsy", 53, 68],
+          ["call", 11, ["getLeft"], []],
+          ["call", 16, ["getX"], []],
+          ["add", 55, 56],
           ["call", 7, ["get"], []],
-          ["sub", 58, 59],
+          ["call", 58, ["intValue"], []],
+          ["sub", 57, 59],
           ["call", 8, ["round"], [60]],
-          ["call", 9, ["ratioAt"], [61, 53]],
+          ["call", 9, ["ratioAt"], [61, 52]],
           ["call", 2, ["get"], []],
           ["ne", 62, 63],
           ["jumpIfFalsy", 64, 68],
           ["call", 2, ["set"], [62]],
-          ["call", 13, ["requestLayout"], []],
+          ["call", 12, ["requestLayout"], []],
           ["return", [true]],
-          ["eq", 18, [1]],
+          ["eq", 17, [1]],
           ["setSlot", 0, 69],
           ["jumpIfTruthy", 69, 74],
-          ["eq", 18, [3]],
+          ["eq", 17, [3]],
           ["setSlot", 0, 72],
           ["getSlot", 0],
           ["jumpIfFalsy", 74, 90],
@@ -1209,29 +1352,28 @@ var GripTouch = inu.jvm.defineClass({
           ["jumpIfFalsy", 77, 80],
           ["return", [false]],
           ["call", 6, ["set"], [[false]]],
-          ["call", 12, ["setAlpha"], [[0.6]]],
-          ["eq", 18, [1]],
+          ["call", 11, ["setAlpha"], [[0.6]]],
+          ["eq", 17, [1]],
           ["jumpIfFalsy", 82, 89],
           ["call", 3, ["edit"], []],
           ["call", 2, ["get"], []],
           ["call", 84, ["putInt"], [4, 85]],
           ["call", 86, ["apply"], []],
-          ["call", 5, ["run"], []],
+          ["call", 5, ["panes"], []],
           ["return", [true]],
           ["return", [true]],
-          ["jump", 96],
+          ["jump", 95],
           ["catch"],
-          ["add", ["grip touch failed: "], 92],
-          ["call", 10, ["e"], [11, 93]],
+          ["call", 10, ["error"], [["touch"], 92]],
           ["return", [false]]
         ],
-        tries: [[12, 16, 92], [17, 39, 92], [40, 46, 92], [47, 52, 92], [53, 68, 92], [69, 79, 92], [80, 89, 92]]
-      }, [LAST_DOWN, DOUBLE_TAP_MS, RATIO, RATIO_PREFS, RATIO_PREF_KEY, invalidatePanes, DRAGGING, DRAG_OFFSET, JMath, Pane, Log, LOG_TAG])
+        tries: [[11, 15, 92], [16, 38, 92], [39, 45, 92], [46, 51, 92], [52, 68, 92], [69, 79, 92], [80, 89, 92]]
+      }, [LAST_DOWN, DOUBLE_TAP_MS, RATIO, RATIO_PREFS, RATIO_PREF_KEY, Invalidate, DRAGGING, DRAG_OFFSET, JMath, Pane, Diag])
     }
   }
 });
 var TOUCH = new GripTouch();
-var createGrip = makeCreateGrip(TOUCH);
+TOUCH_HOLDER.call("set", TOUCH);
 var measureHook = {
   before: inu.xposed.routine({
     v: 1,
@@ -1249,6 +1391,7 @@ var measureHook = {
     source: `
     (ctx) => {
         try {
+          MEASURES.incrementAndGet()
           const l = ctx.thisObject
           const a = LA.instance
           const width = l.getMeasuredWidth()
@@ -1256,9 +1399,7 @@ var measureHook = {
           LEFT_WIDTH.set(0)
           if (a !== null && a.launchLayout === l && Pane.twoPanes()
             && a.actionBarLayout !== null && a.rightActionBarLayout !== null) {
-            // the stock pass measured both panes with Telegram's 35%: do ours. Also
-            // needed at the stock ratio, so the grip stays visible and the panes are
-            // laid out at exactly the width Pane reports to message cells.
+            // the stock pass measured both panes with Telegram's 35%: do ours
             const left = Pane.leftWidth(width, Insets.left(l), Insets.right(l))
             LEFT_WIDTH.set(left)
             a.actionBarLayout.getView().measure(
@@ -1271,11 +1412,11 @@ var measureHook = {
             h.measure(MeasureSpec.makeMeasureSpec(GRIP_W, EXACTLY), MeasureSpec.makeMeasureSpec(height, EXACTLY))
           }
         } catch (e) {
-          Log.e(LOG_TAG, 'measure failed: ' + e)
+          Diag.error('measure', e)
         }
         Scope.exit()
       }`,
-    captures: ["LA", "LEFT_WIDTH", "Pane", "Insets", "MeasureSpec", "EXACTLY", "FindGrip", "GRIP_W", "Log", "LOG_TAG", "Scope"],
+    captures: ["MEASURES", "LA", "LEFT_WIDTH", "Pane", "Insets", "MeasureSpec", "EXACTLY", "FindGrip", "GRIP_W", "Diag", "Scope"],
     slots: 1,
     code: [
       ["capture", 0],
@@ -1289,65 +1430,65 @@ var measureHook = {
       ["capture", 8],
       ["capture", 9],
       ["capture", 10],
+      ["call", 0, ["incrementAndGet"], []],
       ["this"],
-      ["get", 0, ["instance"]],
-      ["call", 11, ["getMeasuredWidth"], []],
-      ["call", 11, ["getMeasuredHeight"], []],
-      ["call", 1, ["set"], [[0]]],
-      ["ne", 12, [null]],
-      ["setSlot", 0, 16],
-      ["jumpIfFalsy", 16, 22],
-      ["get", 12, ["launchLayout"]],
-      ["eq", 19, 11],
-      ["setSlot", 0, 20],
+      ["get", 1, ["instance"]],
+      ["call", 12, ["getMeasuredWidth"], []],
+      ["call", 12, ["getMeasuredHeight"], []],
+      ["call", 2, ["set"], [[0]]],
+      ["ne", 13, [null]],
+      ["setSlot", 0, 17],
+      ["jumpIfFalsy", 17, 23],
+      ["get", 13, ["launchLayout"]],
+      ["eq", 20, 12],
+      ["setSlot", 0, 21],
       ["getSlot", 0],
-      ["setSlot", 0, 22],
-      ["jumpIfFalsy", 22, 27],
-      ["call", 2, ["twoPanes"], []],
-      ["setSlot", 0, 25],
+      ["setSlot", 0, 23],
+      ["jumpIfFalsy", 23, 28],
+      ["call", 3, ["twoPanes"], []],
+      ["setSlot", 0, 26],
       ["getSlot", 0],
-      ["setSlot", 0, 27],
-      ["jumpIfFalsy", 27, 33],
-      ["get", 12, ["actionBarLayout"]],
-      ["ne", 30, [null]],
-      ["setSlot", 0, 31],
+      ["setSlot", 0, 28],
+      ["jumpIfFalsy", 28, 34],
+      ["get", 13, ["actionBarLayout"]],
+      ["ne", 31, [null]],
+      ["setSlot", 0, 32],
       ["getSlot", 0],
-      ["setSlot", 0, 33],
-      ["jumpIfFalsy", 33, 39],
-      ["get", 12, ["rightActionBarLayout"]],
-      ["ne", 36, [null]],
-      ["setSlot", 0, 37],
+      ["setSlot", 0, 34],
+      ["jumpIfFalsy", 34, 40],
+      ["get", 13, ["rightActionBarLayout"]],
+      ["ne", 37, [null]],
+      ["setSlot", 0, 38],
       ["getSlot", 0],
-      ["jumpIfFalsy", 39, 56],
-      ["call", 3, ["left"], [11]],
-      ["call", 3, ["right"], [11]],
-      ["call", 2, ["leftWidth"], [13, 41, 42]],
-      ["call", 1, ["set"], [43]],
-      ["get", 12, ["actionBarLayout"]],
-      ["call", 45, ["getView"], []],
-      ["call", 4, ["makeMeasureSpec"], [43, 5]],
-      ["call", 4, ["makeMeasureSpec"], [14, 5]],
-      ["call", 46, ["measure"], [47, 48]],
-      ["get", 12, ["rightActionBarLayout"]],
-      ["call", 50, ["getView"], []],
-      ["sub", 13, 43],
-      ["call", 4, ["makeMeasureSpec"], [52, 5]],
-      ["call", 4, ["makeMeasureSpec"], [14, 5]],
-      ["call", 51, ["measure"], [53, 54]],
-      ["call", 6, ["in"], [11]],
-      ["ne", 56, [null]],
-      ["jumpIfFalsy", 57, 62],
-      ["call", 4, ["makeMeasureSpec"], [7, 5]],
-      ["call", 4, ["makeMeasureSpec"], [14, 5]],
-      ["call", 56, ["measure"], [59, 60]],
+      ["jumpIfFalsy", 40, 57],
+      ["call", 4, ["left"], [12]],
+      ["call", 4, ["right"], [12]],
+      ["call", 3, ["leftWidth"], [14, 42, 43]],
+      ["call", 2, ["set"], [44]],
+      ["get", 13, ["actionBarLayout"]],
+      ["call", 46, ["getView"], []],
+      ["call", 5, ["makeMeasureSpec"], [44, 6]],
+      ["call", 5, ["makeMeasureSpec"], [15, 6]],
+      ["call", 47, ["measure"], [48, 49]],
+      ["get", 13, ["rightActionBarLayout"]],
+      ["call", 51, ["getView"], []],
+      ["sub", 14, 44],
+      ["call", 5, ["makeMeasureSpec"], [53, 6]],
+      ["call", 5, ["makeMeasureSpec"], [15, 6]],
+      ["call", 52, ["measure"], [54, 55]],
+      ["call", 7, ["in"], [12]],
+      ["ne", 57, [null]],
+      ["jumpIfFalsy", 58, 63],
+      ["call", 5, ["makeMeasureSpec"], [8, 6]],
+      ["call", 5, ["makeMeasureSpec"], [15, 6]],
+      ["call", 57, ["measure"], [60, 61]],
       ["jump", 66],
       ["catch"],
-      ["add", ["measure failed: "], 63],
-      ["call", 8, ["e"], [9, 64]],
+      ["call", 9, ["error"], [["measure"], 64]],
       ["call", 10, ["exit"], []]
     ],
-    tries: [[11, 62, 63]]
-  }, [LA, LEFT_WIDTH, Pane, Insets, MeasureSpec, EXACTLY, FindGrip, GRIP_W, Log, LOG_TAG, Scope])
+    tries: [[11, 63, 64]]
+  }, [MEASURES, LA, LEFT_WIDTH, Pane, Insets, MeasureSpec, EXACTLY, FindGrip, GRIP_W, Diag, Scope])
 };
 var layoutHook = {
   before: inu.xposed.routine({
@@ -1366,6 +1507,7 @@ var layoutHook = {
     source: `
     (ctx) => {
         try {
+          LAYOUTS.incrementAndGet()
           const l = ctx.thisObject
           const a = LA.instance
           const h = FindGrip.in(l)
@@ -1375,17 +1517,20 @@ var layoutHook = {
           else if (a === null || a.launchLayout !== l) why = 'other layout'
           else if (LEFT_WIDTH.get() <= 0) why = 'single pane'
           if (why !== null) {
-            if (LAST_WHY.get() === null || !LAST_WHY.get().equals(why)) {
+            const last = LAST_WHY.get()
+            if (last === null || !last.equals(why)) {
               LAST_WHY.set(why)
-              Log.d(LOG_TAG, 'grip hidden: ' + why)
+              Diag.event('hidden: ' + why)
             }
             if (h !== null) h.layout(0, 0, 0, 0)
             return
           }
           LAST_WHY.set(null)
           if (h === null) {
-            // never add views during a layout pass: create it on the next loop
-            if (!CREATE_PENDING.getAndSet(true)) MAIN.call('post', createGrip)
+            // never add views during a layout pass, and a routine cannot post to
+            // Java: just raise the flag, the JS side (index.ts) posts the creation
+            CREATE_PENDING.set(true)
+            Diag.event('waiting for create')
             return
           }
           const lw = LEFT_WIDTH.get()
@@ -1399,12 +1544,13 @@ var layoutHook = {
             h.measure(MeasureSpec.makeMeasureSpec(GRIP_W, EXACTLY), MeasureSpec.makeMeasureSpec(height, EXACTLY))
           }
           h.layout(left, 0, left + GRIP_W, height)
+          Diag.event('shown at x=' + left)
         } catch (e) {
-          Log.e(LOG_TAG, 'layout failed: ' + e)
+          Diag.error('layout', e)
         }
         Scope.exit()
       }`,
-    captures: ["LA", "FindGrip", "STOPPED", "GRIP_ON", "LEFT_WIDTH", "LAST_WHY", "Log", "LOG_TAG", "CREATE_PENDING", "MAIN", "createGrip", "GRIP_HALF", "MeasureSpec", "GRIP_W", "EXACTLY", "Scope"],
+    captures: ["LAYOUTS", "LA", "FindGrip", "STOPPED", "GRIP_ON", "LEFT_WIDTH", "LAST_WHY", "Diag", "CREATE_PENDING", "GRIP_HALF", "MeasureSpec", "GRIP_W", "EXACTLY", "Scope"],
     slots: 2,
     code: [
       ["capture", 0],
@@ -1421,109 +1567,119 @@ var layoutHook = {
       ["capture", 11],
       ["capture", 12],
       ["capture", 13],
-      ["capture", 14],
-      ["capture", 15],
+      ["call", 0, ["incrementAndGet"], []],
       ["this"],
-      ["get", 0, ["instance"]],
-      ["call", 1, ["in"], [16]],
-      ["call", 2, ["get"], []],
-      ["jumpIfFalsy", 19, 22],
+      ["get", 1, ["instance"]],
+      ["call", 2, ["in"], [15]],
+      ["call", 3, ["get"], []],
+      ["jumpIfFalsy", 18, 21],
       ["return"],
       ["setSlot", 0, [null]],
-      ["call", 3, ["get"], []],
-      ["not", 23],
-      ["jumpIfFalsy", 24, 28],
-      ["setSlot", 0, ["switched off"]],
-      ["jump", 42],
-      ["eq", 17, [null]],
-      ["setSlot", 1, 28],
-      ["jumpIfTruthy", 28, 34],
-      ["get", 17, ["launchLayout"]],
-      ["ne", 31, 16],
-      ["setSlot", 1, 32],
-      ["getSlot", 1],
-      ["jumpIfFalsy", 34, 38],
-      ["setSlot", 0, ["other layout"]],
-      ["jump", 42],
       ["call", 4, ["get"], []],
-      ["le", 38, [0]],
-      ["jumpIfFalsy", 39, 42],
+      ["not", 22],
+      ["jumpIfFalsy", 23, 27],
+      ["setSlot", 0, ["switched off"]],
+      ["jump", 41],
+      ["eq", 16, [null]],
+      ["setSlot", 1, 27],
+      ["jumpIfTruthy", 27, 33],
+      ["get", 16, ["launchLayout"]],
+      ["ne", 30, 15],
+      ["setSlot", 1, 31],
+      ["getSlot", 1],
+      ["jumpIfFalsy", 33, 37],
+      ["setSlot", 0, ["other layout"]],
+      ["jump", 41],
+      ["call", 5, ["get"], []],
+      ["le", 37, [0]],
+      ["jumpIfFalsy", 38, 41],
       ["setSlot", 0, ["single pane"]],
       ["getSlot", 0],
-      ["ne", 42, [null]],
-      ["jumpIfFalsy", 43, 65],
-      ["call", 5, ["get"], []],
-      ["eq", 45, [null]],
-      ["setSlot", 1, 46],
-      ["jumpIfTruthy", 46, 54],
-      ["call", 5, ["get"], []],
+      ["ne", 41, [null]],
+      ["jumpIfFalsy", 42, 63],
+      ["call", 6, ["get"], []],
+      ["eq", 44, [null]],
+      ["setSlot", 1, 45],
+      ["jumpIfTruthy", 45, 52],
       ["getSlot", 0],
-      ["call", 49, ["equals"], [50]],
-      ["not", 51],
-      ["setSlot", 1, 52],
+      ["call", 44, ["equals"], [48]],
+      ["not", 49],
+      ["setSlot", 1, 50],
       ["getSlot", 1],
-      ["jumpIfFalsy", 54, 61],
+      ["jumpIfFalsy", 52, 59],
       ["getSlot", 0],
-      ["call", 5, ["set"], [56]],
+      ["call", 6, ["set"], [54]],
       ["getSlot", 0],
-      ["add", ["grip hidden: "], 58],
-      ["call", 6, ["d"], [7, 59]],
-      ["ne", 18, [null]],
-      ["jumpIfFalsy", 61, 64],
-      ["call", 18, ["layout"], [[0], [0], [0], [0]]],
+      ["add", ["hidden: "], 56],
+      ["call", 7, ["event"], [57]],
+      ["ne", 17, [null]],
+      ["jumpIfFalsy", 59, 62],
+      ["call", 17, ["layout"], [[0], [0], [0], [0]]],
       ["return"],
-      ["call", 5, ["set"], [[null]]],
-      ["eq", 18, [null]],
-      ["jumpIfFalsy", 66, 73],
-      ["call", 8, ["getAndSet"], [[true]]],
-      ["not", 68],
-      ["jumpIfFalsy", 69, 72],
-      ["call", 9, ["call"], [["post"], 10]],
+      ["call", 6, ["set"], [[null]]],
+      ["eq", 17, [null]],
+      ["jumpIfFalsy", 64, 69],
+      ["call", 8, ["set"], [[true]]],
+      ["call", 7, ["event"], [["waiting for create"]]],
       ["return"],
-      ["call", 4, ["get"], []],
-      ["get", 17, ["actionBarLayout"]],
-      ["call", 74, ["getView"], []],
-      ["get", 17, ["rightActionBarLayout"]],
-      ["call", 76, ["getView"], []],
-      ["call", 75, ["getMeasuredHeight"], []],
-      ["call", 75, ["layout"], [[0], [0], 73, 78]],
-      ["call", 77, ["getMeasuredWidth"], []],
-      ["add", 73, 80],
-      ["call", 77, ["getMeasuredHeight"], []],
-      ["call", 77, ["layout"], [73, [0], 81, 82]],
-      ["sub", 73, 11],
-      ["call", 16, ["getMeasuredHeight"], []],
-      ["call", 18, ["getMeasuredHeight"], []],
-      ["ne", 86, 85],
-      ["jumpIfFalsy", 87, 92],
-      ["call", 12, ["makeMeasureSpec"], [13, 14]],
-      ["call", 12, ["makeMeasureSpec"], [85, 14]],
-      ["call", 18, ["measure"], [89, 90]],
-      ["add", 84, 13],
-      ["call", 18, ["layout"], [84, [0], 92, 85]],
-      ["jump", 98],
+      ["call", 5, ["get"], []],
+      ["get", 16, ["actionBarLayout"]],
+      ["call", 70, ["getView"], []],
+      ["get", 16, ["rightActionBarLayout"]],
+      ["call", 72, ["getView"], []],
+      ["call", 71, ["getMeasuredHeight"], []],
+      ["call", 71, ["layout"], [[0], [0], 69, 74]],
+      ["call", 73, ["getMeasuredWidth"], []],
+      ["add", 69, 76],
+      ["call", 73, ["getMeasuredHeight"], []],
+      ["call", 73, ["layout"], [69, [0], 77, 78]],
+      ["sub", 69, 9],
+      ["call", 15, ["getMeasuredHeight"], []],
+      ["call", 17, ["getMeasuredHeight"], []],
+      ["ne", 82, 81],
+      ["jumpIfFalsy", 83, 88],
+      ["call", 10, ["makeMeasureSpec"], [11, 12]],
+      ["call", 10, ["makeMeasureSpec"], [81, 12]],
+      ["call", 17, ["measure"], [85, 86]],
+      ["add", 80, 11],
+      ["call", 17, ["layout"], [80, [0], 88, 81]],
+      ["add", ["shown at x="], 80],
+      ["call", 7, ["event"], [90]],
+      ["jump", 95],
       ["catch"],
-      ["add", ["layout failed: "], 95],
-      ["call", 6, ["e"], [7, 96]],
-      ["call", 15, ["exit"], []]
+      ["call", 7, ["error"], [["layout"], 93]],
+      ["call", 13, ["exit"], []]
     ],
-    tries: [[16, 21, 95], [22, 64, 95], [65, 72, 95], [73, 94, 95]]
-  }, [LA, FindGrip, STOPPED, GRIP_ON, LEFT_WIDTH, LAST_WHY, Log, LOG_TAG, CREATE_PENDING, MAIN, createGrip, GRIP_HALF, MeasureSpec, GRIP_W, EXACTLY, Scope])
+    tries: [[14, 20, 93], [21, 62, 93], [63, 68, 93], [69, 92, 93]]
+  }, [LAYOUTS, LA, FindGrip, STOPPED, GRIP_ON, LEFT_WIDTH, LAST_WHY, Diag, CREATE_PENDING, GRIP_HALF, MeasureSpec, GRIP_W, EXACTLY, Scope])
 };
 var launchLayoutHooks = {
   onMeasure: measureHook,
   onLayout: layoutHook
 };
-var postRemoveGrips = () => {
-  MAIN.call("post", removeGrips);
+var pumpGrip = () => {
+  if (!CREATE_PENDING.call("get") || STOPPED.call("get")) return;
+  MAIN.call("post", CREATE_RUNNABLE);
 };
 var postInvalidatePanes = (delayMs = 0) => {
-  MAIN.call("postDelayed", invalidatePanes, delayMs);
+  MAIN.call("postDelayed", INVALIDATE_RUNNABLE, delayMs);
+};
+var postRemoveGrips = () => {
+  MAIN.call("post", REMOVE_RUNNABLE);
 };
 
 // src/tablet/settings.ts
 var RATIO_MIN_PCT = Math.ceil(RATIO_MIN / 10);
-var makeSettingsPage = (relayout2) => {
+var diagRow = (info) => inu.ui.button({
+  id: "diag",
+  text: "Диагностика разделителя",
+  subtitle: info(),
+  multiline: true,
+  onClick: () => {
+    LAST_ERROR.call("set", null);
+  }
+});
+var makeSettingsPage = (relayout2, diagInfo2) => {
   const applyRatio = (permille) => {
     setRatio(permille);
     relayout2();
@@ -1598,7 +1754,8 @@ var makeSettingsPage = (relayout2) => {
       }),
       inu.ui.separator(
         `По умолчанию Telegram отдаёт списку чатов ${STOCK_LEFT_PERMILLE / 10}% (минимум ${MIN_LEFT_DP}dp). Чату всегда остаётся минимум ${MIN_RIGHT_DP}dp.`
-      )
+      ),
+      diagRow(diagInfo2)
     ]
   });
   return page;
@@ -1676,9 +1833,18 @@ disposers.push(inu.xposed.hookAllOverloads(LA, "setupActionBarLayout", {
 }));
 hookLaunchLayoutSafely();
 var poll = setInterval(() => {
-  if (hookLaunchLayout()) clearInterval(poll);
-}, 1e3);
-inu.registerSettings(makeSettingsPage(refresh));
+  hookLaunchLayoutSafely();
+  pumpGrip();
+}, 200);
+var diagInfo = () => {
+  const err = LAST_ERROR.call("get");
+  const lines = [
+    `hooked=${layoutHooked} measures=${MEASURES.call("get")} layouts=${LAYOUTS.call("get")} ${LAST_EVENT.call("get")}`
+  ];
+  if (err !== null) lines.push("error: " + err);
+  return lines.join("\n");
+};
+inu.registerSettings(makeSettingsPage(refresh, diagInfo));
 inu.onUnload(() => {
   clearInterval(poll);
   for (const d of disposers) {

@@ -14,10 +14,10 @@
 //   index.ts     wiring: install hooks, find the launch layout, lifecycle
 
 import {
-  AU, LA, LOG_TAG, Log, MAIN, SCOPE_DEPTH, STOPPED,
+  AU, LA, LAYOUTS, LAST_ERROR, LAST_EVENT, LOG_TAG, Log, MAIN, MEASURES, SCOPE_DEPTH, STOPPED,
 } from './state.js'
 import { installHooks } from './hooks.js'
-import { launchLayoutHooks, postRemoveGrips } from './grip.js'
+import { launchLayoutHooks, postRemoveGrips, pumpGrip } from './grip.js'
 import { makeSettingsPage } from './settings.js'
 
 const disposers: (() => void)[] = installHooks()
@@ -88,15 +88,27 @@ disposers.push(inu.xposed.hookAllOverloads(LA, 'setupActionBarLayout', {
 
 // the JS phase above may be skipped (busy engine on startup), so also poll
 hookLaunchLayoutSafely()
+// The same tick serves the grip: a layout pass only raises a flag (routines
+// cannot post to Java), and the plugin thread posts the creation.
 const poll = setInterval(() => {
-  if (hookLaunchLayout()) clearInterval(poll)
-}, 1000)
+  hookLaunchLayoutSafely()
+  pumpGrip()
+}, 200)
 
 // ---------------------------------------------------------------------------
 // settings
 // ---------------------------------------------------------------------------
 
-inu.registerSettings(makeSettingsPage(refresh))
+const diagInfo = (): string => {
+  const err = LAST_ERROR.call('get')
+  const lines = [
+    `hooked=${layoutHooked} measures=${MEASURES.call('get')} layouts=${LAYOUTS.call('get')} ${LAST_EVENT.call('get')}`,
+  ]
+  if (err !== null) lines.push('error: ' + err)
+  return lines.join('\n')
+}
+
+inu.registerSettings(makeSettingsPage(refresh, diagInfo))
 
 // ---------------------------------------------------------------------------
 // lifecycle

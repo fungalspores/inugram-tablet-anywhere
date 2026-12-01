@@ -9,15 +9,20 @@
 //     stock pass always uses Telegram's own 35%;
 //   - onLayout: lays both panes out at that split and puts the grip on the border.
 //
-// Declaration order matters: a routine captures free names by value when it is
-// BUILT, so everything a routine uses has to be declared above it. Cross-
-// routine calls go through static-method classes (routines only call members).
+// Rules this file follows (learned the hard way, see git history):
+//   - a routine captures free names by value when BUILT: declare above, use below;
+//   - a routine can only call members of Java values: shared logic lives in
+//     static-method classes, never in bare JS functions or `.run()` on routines;
+//   - a routine cannot hand another routine to Java (PluginRefusal: forbidden):
+//     anything posted to the main thread is a defineClass Runnable;
+//   - numbers cross as long: `setColor(int)` needs a value inside the int range.
 
 import {
-  AU, ArrayDeque, AtomicBoolean, AtomicInteger, AtomicReference, ChatActivity, CREATE_PENDING,
-  DOUBLE_TAP_MS, Drawable, DRAGGING, EXACTLY, GradientDrawable, GRIP_ON, GRIP_PREFIX, GRIP_TAG,
-  JArray, JMath, LA, LayerDrawable, LEFT_WIDTH, Log, LOG_TAG, MAIN, MeasureSpec, PointerIcon,
-  POINTER_GRAB, RATIO, RATIO_PREF_KEY, RATIO_PREFS, STOPPED, View, ViewGroup,
+  AU, ArrayDeque, AtomicBoolean, AtomicReference, ChatActivity, CREATE_PENDING,
+  Diag, DOUBLE_TAP_MS, Drawable, DRAGGING, EXACTLY, GradientDrawable, GRIP_ON, GRIP_PREFIX,
+  GRIP_TAG, JArray, JMath, LA, LAYOUTS, LayerDrawable, LEFT_WIDTH, Log, LOG_TAG, MAIN,
+  MeasureSpec, MEASURES, PointerIcon, POINTER_GRAB, RATIO, RATIO_PREF_KEY, RATIO_PREFS,
+  STOPPED, View, ViewGroup,
 } from './state.js'
 import { Pane } from './pane.js'
 import { Scope } from './scope.js'
@@ -28,11 +33,13 @@ import { Scope } from './scope.js'
 
 const GRIP_W: number = AU.callStatic('dp', 16)
 const GRIP_HALF: number = Math.floor(GRIP_W / 2)
+// ARGB as a signed 32-bit int (see the note on numbers at the top)
+const PILL_COLOR: number = 0x99888888 - 0x100000000
 
-// state shared between touch events (atomics: read/written on the UI thread)
-const DRAG_OFFSET: any = new AtomicInteger(0) // down x inside the grip
+const DRAG_OFFSET: any = new AtomicReference() // down x inside the grip, as an Integer
 const LAST_DOWN: any = new AtomicReference() // down time, for double tap
-const LAST_WHY: any = new AtomicReference() // last "grip hidden" reason, to log once
+const LAST_WHY: any = new AtomicReference() // last "grip hidden" reason, logged once
+const TOUCH_HOLDER: any = new AtomicReference() // the grip's touch listener
 
 // ---------------------------------------------------------------------------
 // helper classes (routines call them as members)
@@ -94,99 +101,150 @@ const Insets: any = inu.jvm.defineClass({
   },
 })
 
-// ---------------------------------------------------------------------------
-// routines posted to the main thread from JS (never during a layout pass)
-// ---------------------------------------------------------------------------
-
-/** creates the grip inside the current launch layout; `touch` is the listener */
-const makeCreateGrip = (touch: any) => inu.jvm.routine(() => {
-  CREATE_PENDING.set(false)
-  try {
-    if (STOPPED.get()) return
-    const a = LA.instance
-    if (a === null || a.launchLayout === null) return
-    const l = a.launchLayout
-    if (FindGrip.in(l) !== null) return
-    const pill = new GradientDrawable()
-    pill.setColor(0x99888888 | 0)
-    pill.setCornerRadius(AU.dp(2) + 0.5)
-    pill.setSize(AU.dp(4), AU.dp(56))
-    const layers = JArray.newInstance(Drawable, 1)
-    JArray.set(layers, 0, pill)
-    const bg = new LayerDrawable(layers)
-    bg.setLayerGravity(0, 17) // Gravity.CENTER
-    const h = new View(a)
-    h.setTag(GRIP_TAG)
-    h.setBackground(bg)
-    h.setAlpha(0.6)
-    h.setClickable(true)
-    h.setOnTouchListener(touch)
-    try {
-      h.setPointerIcon(PointerIcon.getSystemIcon(a, POINTER_GRAB))
-    } catch (e) {
-    }
-    l.addView(h)
-    l.requestLayout()
-  } catch (e) {
-    Log.e(LOG_TAG, 'createGrip failed: ' + e)
-  }
-})
-
-/** removes every grip (unload, or the grip was switched off) */
-const removeGrips = inu.jvm.routine(() => {
-  try {
-    const a = LA.instance
-    if (a === null || a.launchLayout === null) return
-    FindGrip.in(a.launchLayout)
-    a.launchLayout.requestLayout()
-  } catch (e) {
-  }
+/** creates the grip inside the current launch layout; must run on the main thread */
+const Create: any = inu.jvm.defineClass({
+  staticMethods: {
+    grip: {
+      params: [],
+      returns: 'void',
+      body: inu.jvm.routine(function () {
+        CREATE_PENDING.set(false)
+        try {
+          if (STOPPED.get()) return
+          const a = LA.instance
+          if (a === null || a.launchLayout === null) {
+            Diag.event('create: no activity')
+            return
+          }
+          const l = a.launchLayout
+          if (FindGrip.in(l) !== null) return
+          const pill = new GradientDrawable()
+          pill.setColor(PILL_COLOR)
+          pill.setCornerRadius(AU.dp(2) + 0.5)
+          pill.setSize(AU.dp(4), AU.dp(56))
+          const layers = JArray.newInstance(Drawable, 1)
+          JArray.set(layers, 0, pill)
+          const bg = new LayerDrawable(layers)
+          bg.setLayerGravity(0, 17) // Gravity.CENTER
+          const h = new View(a)
+          h.setTag(GRIP_TAG)
+          h.setBackground(bg)
+          h.setAlpha(0.6)
+          h.setClickable(true)
+          const touch = TOUCH_HOLDER.get()
+          if (touch !== null) h.setOnTouchListener(touch)
+          try {
+            h.setPointerIcon(PointerIcon.getSystemIcon(a, POINTER_GRAB))
+          } catch (e) {
+          }
+          l.addView(h)
+          l.requestLayout()
+          Diag.event('created')
+        } catch (e) {
+          Diag.error('create', e)
+        }
+      }),
+    },
+  },
 })
 
 /** after a width change both pane trees (and the open chat's messages) must be
  *  re-measured, otherwise nested screens keep their old size */
-const invalidatePanes: any = inu.jvm.routine(() => {
-  try {
-    const a = LA.instance
-    if (a === null) return
-    const q = new ArrayDeque()
-    if (a.actionBarLayout !== null) q.add(a.actionBarLayout.getView())
-    if (a.rightActionBarLayout !== null) q.add(a.rightActionBarLayout.getView())
-    let n = 0
-    while (!q.isEmpty() && n < 5000) {
-      const v = q.poll()
-      n++
-      v.forceLayout()
-      if (v instanceof ViewGroup) {
-        for (let i = 0; i < v.getChildCount(); i++) q.add(v.getChildAt(i))
-      }
-    }
-    // message layouts are keyed by width with a 52dp hysteresis: reset them
-    const rl = a.rightActionBarLayout
-    const f = rl === null ? null : rl.getLastFragment()
-    if (f !== null && f instanceof ChatActivity) {
-      const msgs = f.messages
-      if (msgs !== null) {
-        for (const m of msgs) {
-          m.forceUpdate = true
-          m.layoutCreated = false
+const Invalidate: any = inu.jvm.defineClass({
+  staticMethods: {
+    panes: {
+      params: [],
+      returns: 'void',
+      body: inu.jvm.routine(function () {
+        try {
+          const a = LA.instance
+          if (a === null) return
+          const q = new ArrayDeque()
+          if (a.actionBarLayout !== null) q.add(a.actionBarLayout.getView())
+          if (a.rightActionBarLayout !== null) q.add(a.rightActionBarLayout.getView())
+          if (a.layersActionBarLayout !== null) q.add(a.layersActionBarLayout.getView())
+          let n = 0
+          while (!q.isEmpty() && n < 5000) {
+            const v = q.poll()
+            n++
+            v.forceLayout()
+            if (v instanceof ViewGroup) {
+              for (let i = 0; i < v.getChildCount(); i++) q.add(v.getChildAt(i))
+            }
+          }
+          // message layouts are keyed by width with a 52dp hysteresis: reset them
+          const rl = a.rightActionBarLayout
+          const f = rl === null ? null : rl.getLastFragment()
+          if (f !== null && f instanceof ChatActivity) {
+            const msgs = f.messages
+            if (msgs !== null) {
+              for (const m of msgs) {
+                m.forceUpdate = true
+                m.layoutCreated = false
+              }
+            }
+            const ad = f.chatAdapter
+            if (ad !== null) ad.notifyDataSetChanged()
+          }
+          const l = a.launchLayout
+          if (l !== null) l.requestLayout()
+        } catch (e) {
+          Diag.error('invalidate', e)
         }
-      }
-      const ad = f.chatAdapter
-      if (ad !== null) ad.notifyDataSetChanged()
-    }
-    const l = a.launchLayout
-    if (l !== null) l.requestLayout()
-  } catch (e) {
-    Log.e(LOG_TAG, 'invalidatePanes failed: ' + e)
-  }
+      }),
+    },
+  },
 })
+
+/** Java Runnables for the main thread (routines cannot be posted directly) */
+const RunnableC: any = inu.jvm.cls('java.lang.Runnable')
+const PostedCreate: any = inu.jvm.defineClass({
+  interfaces: [RunnableC],
+  methods: {
+    run: {
+      params: [],
+      returns: 'void',
+      body: inu.jvm.routine(function () { Create.grip() }),
+    },
+  },
+})
+const PostedInvalidate: any = inu.jvm.defineClass({
+  interfaces: [RunnableC],
+  methods: {
+    run: {
+      params: [],
+      returns: 'void',
+      body: inu.jvm.routine(function () { Invalidate.panes() }),
+    },
+  },
+})
+const PostedRemove: any = inu.jvm.defineClass({
+  interfaces: [RunnableC],
+  methods: {
+    run: {
+      params: [],
+      returns: 'void',
+      body: inu.jvm.routine(function () {
+        try {
+          const a = LA.instance
+          if (a === null || a.launchLayout === null) return
+          FindGrip.in(a.launchLayout)
+          a.launchLayout.requestLayout()
+        } catch (e) {
+        }
+      }),
+    },
+  },
+})
+const INVALIDATE_RUNNABLE: any = new PostedInvalidate()
+const CREATE_RUNNABLE: any = new PostedCreate()
+const REMOVE_RUNNABLE: any = new PostedRemove()
 
 // ---------------------------------------------------------------------------
 // the grip's touch handling
 // ---------------------------------------------------------------------------
 
-const GripTouch = inu.jvm.defineClass({
+const GripTouch: any = inu.jvm.defineClass({
   interfaces: [inu.jvm.cls('android.view.View$OnTouchListener')],
   methods: {
     onTouch: {
@@ -206,7 +264,7 @@ const GripTouch = inu.jvm.defineClass({
               LAST_DOWN.set(null)
               RATIO.set(0)
               RATIO_PREFS.edit().putInt(RATIO_PREF_KEY, 0).apply()
-              invalidatePanes.run()
+              Invalidate.panes()
               p.requestLayout()
               return true
             }
@@ -221,7 +279,7 @@ const GripTouch = inu.jvm.defineClass({
             const w = p.getWidth()
             if (w > 0) {
               // divider x = grip left + finger offset inside the grip
-              const x = v.getLeft() + e.getX() - DRAG_OFFSET.get()
+              const x = v.getLeft() + e.getX() - DRAG_OFFSET.get().intValue()
               const r = Pane.ratioAt(JMath.round(x), w)
               if (r !== RATIO.get()) {
                 RATIO.set(r)
@@ -236,13 +294,13 @@ const GripTouch = inu.jvm.defineClass({
             v.setAlpha(0.6)
             if (act === 1) {
               RATIO_PREFS.edit().putInt(RATIO_PREF_KEY, RATIO.get()).apply()
-              invalidatePanes.run()
+              Invalidate.panes()
             }
             return true
           }
           return true
         } catch (err) {
-          Log.e(LOG_TAG, 'grip touch failed: ' + err)
+          Diag.error('touch', err)
           return false
         }
       }),
@@ -250,7 +308,7 @@ const GripTouch = inu.jvm.defineClass({
   },
 })
 const TOUCH: any = new GripTouch()
-const createGrip: any = makeCreateGrip(TOUCH)
+TOUCH_HOLDER.call('set', TOUCH)
 
 // ---------------------------------------------------------------------------
 // launch layout hooks
@@ -260,6 +318,7 @@ const measureHook = {
   before: inu.xposed.routine(() => Scope.enter()),
   after: inu.xposed.routine((ctx) => {
     try {
+      MEASURES.incrementAndGet()
       const l = ctx.thisObject
       const a = LA.instance
       const width = l.getMeasuredWidth()
@@ -267,9 +326,7 @@ const measureHook = {
       LEFT_WIDTH.set(0)
       if (a !== null && a.launchLayout === l && Pane.twoPanes()
         && a.actionBarLayout !== null && a.rightActionBarLayout !== null) {
-        // the stock pass measured both panes with Telegram's 35%: do ours. Also
-        // needed at the stock ratio, so the grip stays visible and the panes are
-        // laid out at exactly the width Pane reports to message cells.
+        // the stock pass measured both panes with Telegram's 35%: do ours
         const left = Pane.leftWidth(width, Insets.left(l), Insets.right(l))
         LEFT_WIDTH.set(left)
         a.actionBarLayout.getView().measure(
@@ -282,7 +339,7 @@ const measureHook = {
         h.measure(MeasureSpec.makeMeasureSpec(GRIP_W, EXACTLY), MeasureSpec.makeMeasureSpec(height, EXACTLY))
       }
     } catch (e) {
-      Log.e(LOG_TAG, 'measure failed: ' + e)
+      Diag.error('measure', e)
     }
     Scope.exit()
   }),
@@ -292,6 +349,7 @@ const layoutHook = {
   before: inu.xposed.routine(() => Scope.enter()),
   after: inu.xposed.routine((ctx) => {
     try {
+      LAYOUTS.incrementAndGet()
       const l = ctx.thisObject
       const a = LA.instance
       const h = FindGrip.in(l)
@@ -301,17 +359,20 @@ const layoutHook = {
       else if (a === null || a.launchLayout !== l) why = 'other layout'
       else if (LEFT_WIDTH.get() <= 0) why = 'single pane'
       if (why !== null) {
-        if (LAST_WHY.get() === null || !LAST_WHY.get().equals(why)) {
+        const last = LAST_WHY.get()
+        if (last === null || !last.equals(why)) {
           LAST_WHY.set(why)
-          Log.d(LOG_TAG, 'grip hidden: ' + why)
+          Diag.event('hidden: ' + why)
         }
         if (h !== null) h.layout(0, 0, 0, 0)
         return
       }
       LAST_WHY.set(null)
       if (h === null) {
-        // never add views during a layout pass: create it on the next loop
-        if (!CREATE_PENDING.getAndSet(true)) MAIN.call('post', createGrip)
+        // never add views during a layout pass, and a routine cannot post to
+        // Java: just raise the flag, the JS side (index.ts) posts the creation
+        CREATE_PENDING.set(true)
+        Diag.event('waiting for create')
         return
       }
       const lw = LEFT_WIDTH.get()
@@ -325,8 +386,9 @@ const layoutHook = {
         h.measure(MeasureSpec.makeMeasureSpec(GRIP_W, EXACTLY), MeasureSpec.makeMeasureSpec(height, EXACTLY))
       }
       h.layout(left, 0, left + GRIP_W, height)
+      Diag.event('shown at x=' + left)
     } catch (e) {
-      Log.e(LOG_TAG, 'layout failed: ' + e)
+      Diag.error('layout', e)
     }
     Scope.exit()
   }),
@@ -338,10 +400,17 @@ export const launchLayoutHooks = {
   onLayout: layoutHook,
 }
 
-export const postRemoveGrips = (): void => {
-  MAIN.call('post', removeGrips)
+/** called from JS: when a layout pass asked for the grip, create it on the main thread */
+export const pumpGrip = (): void => {
+  if (!CREATE_PENDING.call('get') || STOPPED.call('get')) return
+  MAIN.call('post', CREATE_RUNNABLE)
 }
 
+/** run after a ratio change from the settings page */
 export const postInvalidatePanes = (delayMs = 0): void => {
-  MAIN.call('postDelayed', invalidatePanes, delayMs)
+  MAIN.call('postDelayed', INVALIDATE_RUNNABLE, delayMs)
+}
+
+export const postRemoveGrips = (): void => {
+  MAIN.call('post', REMOVE_RUNNABLE)
 }
