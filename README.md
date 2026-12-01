@@ -27,7 +27,7 @@ If the layout doesn't switch right away, resize the window or rotate the device 
 | Two panes in windows and split-screen | on | Main switch |
 | Minimum window width | 600 dp | Below this width the app stays single-pane. The left pane needs at least 320 dp |
 | Tablet even in a narrow window | off | Treats the window as a tablet even when the system reports a phone-sized window (< 600 dp smallest width). Applied after a resize, rotation or restart |
-| Draggable divider | on | A grip on the pane border: drag it to resize the chat list. The width is saved |
+| Draggable divider | on | A grip on the pane border: drag it to resize the chat list. The width is saved; double-tap the grip to reset it |
 | Chat list width | stock | The same as a slider: 15–85% of the window. The chat list keeps at least 260 dp, the chat at least 320 dp |
 | Reset width | — | Back to Telegram's default width (35%, at least 320 dp) |
 
