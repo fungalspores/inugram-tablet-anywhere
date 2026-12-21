@@ -14,7 +14,7 @@
 //   index.ts     wiring: install hooks, find the launch layout, lifecycle
 
 import {
-  AU, LA, LAYOUTS, LAST_ERROR, LAST_EVENT, LOG_TAG, Log, MAIN, MEASURES, SCOPE_DEPTH, STOPPED,
+  AU, Diag, LA, LAYOUTS, LAST_ERROR, LAST_EVENT, LOG_TAG, Log, MAIN, MEASURES, SCOPE_DEPTH, STOPPED,
 } from './state.js'
 import { installHooks } from './hooks.js'
 import { launchLayoutHooks, postRemoveGrips, pumpGrip } from './grip.js'
@@ -50,13 +50,62 @@ const refresh = (): void => {
 
 let layoutHooked = false
 
+// ---------------------------------------------------------------------------
+// cold start recovery
+// ---------------------------------------------------------------------------
+// Inugram starts plugins that only have unsafe.jvm / unsafe.xposed grants in
+// LaunchActivity.onResume (BootCohort.bootsEarly skips them), i.e. AFTER the
+// activity built its UI with stock logic. In a window that means a phone
+// layout: AndroidUtilities.isTablet() was cached as false before our hook
+// existed, so there is no launch layout to hook at all. Reset the cache and
+// ask the activity to rebuild its layout in tablet mode.
+
+const System: any = inu.jvm.cls('java.lang.System')
+let lastRecoverAt = 0
+let lastActivityId = 0
+
+/** runs on the main thread: reset the tablet cache and rebuild the layout */
+const recover = inu.jvm.routine(() => {
+  try {
+    AU.resetTabletFlag()
+    if (!AU.isTablet()) return // genuinely not a tablet window
+    const a = LA.instance
+    if (a === null) return
+    a.invalidateTabletMode() // private: rebuilds the layout for the new mode
+    Log.d(LOG_TAG, 'tablet mode recovered')
+  } catch (e) {
+    Diag.error('recover', e)
+  }
+})
+
+function recoverTabletMode(): void {
+  const now = Date.now()
+  if (now - lastRecoverAt < 2000) return // at most once per 2 s
+  lastRecoverAt = now
+  MAIN.call('post', recover)
+}
+
+/** a new LaunchActivity was created (recreation, account switch): its layout
+ *  was built by stock code, so make it redo checkLayout for our two panes */
+function onActivityMaybeReplaced(): void {
+  const activity = LA.getStaticField('instance')
+  if (activity === null) return
+  const id = System.callStatic('identityHashCode', activity) as number
+  if (id === lastActivityId) return
+  lastActivityId = id
+  if (layoutHooked) refresh()
+}
+
 /** hooks onMeasure/onLayout of the current launch layout's class; true once done */
 function hookLaunchLayout(): boolean {
   if (layoutHooked) return true
   const activity = LA.getStaticField('instance')
   if (activity === null) return false
   const layout = activity.getField('launchLayout')
-  if (layout === null) return false
+  if (layout === null) {
+    recoverTabletMode()
+    return false
+  }
   const cls = layout.call('getClass') as JavaClass
   disposers.push(inu.xposed.hookAllOverloads(cls, 'onMeasure', launchLayoutHooks.onMeasure))
   disposers.push(inu.xposed.hookAllOverloads(cls, 'onLayout', launchLayoutHooks.onLayout))
@@ -66,11 +115,12 @@ function hookLaunchLayout(): boolean {
   return true
 }
 
-function hookLaunchLayoutSafely(): void {
+function hookLaunchLayoutSafely(): boolean {
   try {
-    hookLaunchLayout()
+    return hookLaunchLayout()
   } catch (e) {
     console.error('tablet: hook failed', e)
+    return false
   }
 }
 
@@ -91,7 +141,8 @@ hookLaunchLayoutSafely()
 // The same tick serves the grip: a layout pass only raises a flag (routines
 // cannot post to Java), and the plugin thread posts the creation.
 const poll = setInterval(() => {
-  hookLaunchLayoutSafely()
+  if (!hookLaunchLayoutSafely()) return
+  onActivityMaybeReplaced()
   pumpGrip()
 }, 200)
 
@@ -102,7 +153,7 @@ const poll = setInterval(() => {
 const diagInfo = (): string => {
   const err = LAST_ERROR.call('get')
   const lines = [
-    `hooked=${layoutHooked} measures=${MEASURES.call('get')} layouts=${LAYOUTS.call('get')} ${LAST_EVENT.call('get')}`,
+    `hooked=${layoutHooked} activity=${lastActivityId} measures=${MEASURES.call('get')} layouts=${LAYOUTS.call('get')} ${LAST_EVENT.call('get')}`,
   ]
   if (err !== null) lines.push('error: ' + err)
   return lines.join('\n')

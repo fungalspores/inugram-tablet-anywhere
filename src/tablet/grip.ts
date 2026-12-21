@@ -137,7 +137,18 @@ const Create: any = inu.jvm.defineClass({
             h.setPointerIcon(PointerIcon.getSystemIcon(a, POINTER_GRAB))
           } catch (e) {
           }
-          l.addView(h)
+          // z-order: stock children are background, left pane, right pane,
+          // shadowTablet, layersView. Insert before the shadow so pop-ups and
+          // their dimming cover the grip (it used to be added last, on top of them).
+          let idx = -1
+          const shadow = a.shadowTablet
+          if (shadow !== null) idx = l.indexOfChild(shadow)
+          if (idx < 0) {
+            const lv = a.layersActionBarLayout
+            if (lv !== null) idx = l.indexOfChild(lv.getView())
+          }
+          if (idx >= 0) l.addView(h, idx)
+          else l.addView(h)
           l.requestLayout()
           Diag.event('created')
         } catch (e) {
@@ -191,6 +202,26 @@ const Invalidate: any = inu.jvm.defineClass({
         } catch (e) {
           Diag.error('invalidate', e)
         }
+      }),
+    },
+  },
+})
+
+/** true when the chat pane shows an overlay that reaches the pane border
+ *  (attach menu / bots menu): the grip is a sibling above the pane and would
+ *  be drawn over it */
+const Overlays: any = inu.jvm.defineClass({
+  staticMethods: {
+    chatCovered: {
+      params: [],
+      returns: 'boolean',
+      body: inu.jvm.routine(function () {
+        const a = LA.instance
+        if (a === null || a.rightActionBarLayout === null) return false
+        const f = a.rightActionBarLayout.getLastFragment()
+        if (f === null || !(f instanceof ChatActivity)) return false
+        const alert = f.chatAttachAlert
+        return alert !== null && alert.isShowing()
       }),
     },
   },
@@ -358,6 +389,7 @@ const layoutHook = {
       if (!GRIP_ON.get()) why = 'switched off'
       else if (a === null || a.launchLayout !== l) why = 'other layout'
       else if (LEFT_WIDTH.get() <= 0) why = 'single pane'
+      else if (Overlays.chatCovered()) why = 'chat overlay'
       if (why !== null) {
         const last = LAST_WHY.get()
         if (last === null || !last.equals(why)) {
